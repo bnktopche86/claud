@@ -22,8 +22,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 AUDIO_EXT = {".m4a", ".mp3", ".wav", ".amr", ".3gp", ".ogg", ".aac", ".opus"}
-# 갤럭시 통화 녹음 파일명 예: "통화 녹음 홍길동_261207_143015.m4a", "Call recording 01012345678_261207_143015.m4a"
-PREFIX_RE = re.compile(r"^(통화\s*녹음|call\s*recording)\s*", re.IGNORECASE)
+# 갤럭시 통화 녹음 파일명 예: "통화 홍길동_261207_143015.m4a", "통화 녹음 홍길동_261207_143015.m4a",
+# "Call recording 01012345678_261207_143015.m4a"
+PREFIX_RE = re.compile(r"^(?:통화(?:\s*녹음)?|call\s*recording)\s+", re.IGNORECASE)
+SCRIPT_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})_")
 STAMP_RE = re.compile(r"^(?P<name>.*?)[_\s-]*(?P<d>\d{6})[_\s-](?P<t>\d{6})$")
 # Whisper가 무음 구간에서 지어내는 대표적인 문구 (유튜브 자막 학습 흔적)
 HALLUCINATIONS = (
@@ -247,14 +249,22 @@ def run_transcription(cfg: dict, root: Path) -> int:
 
 # ---------------------------------------------------------------- 분석 (Claude)
 
-def pending_analysis(root: Path) -> list[Path]:
+def pending_analysis(root: Path, start_date: str = "") -> list[Path]:
+    """아직 요약이 없는 스크립트 (통화 시각순). start_date 이전 통화는 제외."""
     scripts = sorted((root / "스크립트").glob("*.txt"))
     summaries = root / "요약"
-    return [p for p in scripts if not (summaries / f"{p.stem}.md").exists()]
+    out = []
+    for p in scripts:
+        m = SCRIPT_DATE_RE.match(p.name)
+        if start_date and m and m.group(1) < start_date:
+            continue
+        if not (summaries / f"{p.stem}.md").exists():
+            out.append(p)
+    return out
 
 
 def run_analysis(cfg: dict, root: Path) -> None:
-    if not pending_analysis(root):
+    if not pending_analysis(root, cfg["start_date"]):
         log.info("분석할 스크립트 없음")
         return
     exe = shutil.which(cfg["claude_command"])
@@ -264,7 +274,7 @@ def run_analysis(cfg: dict, root: Path) -> None:
     for sub in ("요약", "사람별", "일일요약"):
         (root / sub).mkdir(exist_ok=True)
     for _ in range(int(cfg["max_analyze_batches_per_run"])):
-        todo = pending_analysis(root)[: int(cfg["analyze_batch_size"])]
+        todo = pending_analysis(root, cfg["start_date"])[: int(cfg["analyze_batch_size"])]
         if not todo or not analyze_batch(cfg, root, exe, todo):
             break
 
@@ -280,7 +290,7 @@ def analyze_batch(cfg: dict, root: Path, exe: str, todo: list[Path]) -> bool:
     )
     cmd = [exe, "-p", "--permission-mode", "acceptEdits",
            "--allowedTools", "Read", "Write", "Edit", "Glob", "Grep"]
-    before = len(pending_analysis(root))
+    before = len(pending_analysis(root, cfg["start_date"]))
     log.info("Claude 분석 시작: %d개 (분석 대기 전체 %d개)", len(todo), before)
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
@@ -293,7 +303,7 @@ def analyze_batch(cfg: dict, root: Path, exe: str, todo: list[Path]) -> bool:
     if res.returncode != 0:
         log.error("Claude 분석 실패 (코드 %s): %s", res.returncode, (res.stderr or res.stdout)[-2000:])
         return False
-    left = len(pending_analysis(root))
+    left = len(pending_analysis(root, cfg["start_date"]))
     log.info("Claude 분석 끝 (남은 스크립트 %d개). 응답 끝부분: %s", left, res.stdout.strip()[-500:])
     return left < before
 
