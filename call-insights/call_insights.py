@@ -51,7 +51,37 @@ DEFAULT_CONFIG = {
     # Claude 한 번 호출에 분석하는 스크립트 수, 한 회차에 호출하는 최대 횟수
     "analyze_batch_size": 10,
     "max_analyze_batches_per_run": 4,
+    # Notion '📞 통화 기록' 데이터베이스의 data source ID. 빈 값이면 Notion 연동 안 함
+    "notion_data_source_id": "",
+    # 날짜와 시간이 정해진 약속을 Google Calendar에 등록할지
+    "calendar_enabled": False,
+    # Claude가 써도 되는 MCP 도구 (claude mcp list 의 이름 기준. "claude.ai Notion" → mcp__claude_ai_Notion)
+    "extra_allowed_tools": [],
 }
+
+NOTION_SECTION = """## Notion: 통화마다 한 페이지
+- 데이터베이스(data source) ID: `{ds}` (collection://{ds})
+- 만들기 전에 이 데이터베이스에서 `스크립트 파일` 속성이 같은 페이지가 이미 있는지 확인해. 있으면 새로 만들지 마.
+- 속성:
+  - `제목`: "상대 · 핵심 한마디" (예: "엔우드 이경순 · 오일 129번 5L×2 주문")
+  - `상대`, `한줄요약`
+  - `통화일시`: 통화 시각 (datetime)
+  - `분류`: 업무 / 개인 / 가족 / 금융·행정 / 광고·스팸 / 기타 중 하나
+  - `중요도`: 높음 / 보통 / 낮음 중 하나 (돈·납기·가족 건강·약속은 높음, 단순 확인은 낮음)
+  - `내 할 일`, `상대가 할 일`, `일정`: 짧게 한 줄씩, 없으면 비워 둬
+  - `캘린더 등록`: 이번에 캘린더에 넣었으면 체크
+  - `스크립트 파일`: 스크립트 파일명 그대로 (예: `2026-12-07_100813_이경순(㈜엔우드).txt`)
+- 본문: 핵심 내용 불릿 몇 줄과 주의할 점. 광고·스팸은 본문 없이."""
+
+CALENDAR_SECTION = """## Google Calendar: 확정된 약속만
+- 기본 캘린더(primary)에 넣어.
+- **날짜와 시작 시간이 둘 다 분명하고, 현재 시각 이후인 약속**만 등록해 (미팅, 방문, 병원, 학원 상담 등).
+  "다음 주쯤", "시간 미정", 기한만 있는 할 일, 이미 지난 일정은 넣지 마. 그건 할 일 목록에만 남겨.
+- 제목: `📞 <약속 내용> · <상대>`. 끝나는 시간을 모르면 1시간으로 잡아.
+- 설명: 통화 한 줄 요약과 `출처: <스크립트 파일명>`.
+- 참석자는 넣지 마 (다른 사람에게 초대 메일이 가지 않게).
+- 넣기 전에 그날 일정을 조회해서 같은 시간대에 같은 내용이 이미 있으면 넣지 마."""
+
 
 log = logging.getLogger("call_insights")
 
@@ -285,6 +315,12 @@ def run_analysis(cfg: dict, root: Path) -> None:
 def analyze_batch(cfg: dict, root: Path, exe: str, todo: list[Path]) -> bool:
     """스크립트 몇 개를 Claude로 분석. 실패하면 False (남은 건 다음 회차에 재시도)."""
     guide = (HERE / "ANALYZE.md").read_text(encoding="utf-8")
+    ds = cfg["notion_data_source_id"]
+    if ds or cfg["calendar_enabled"]:
+        guide += "\n\n" + (HERE / "INTEGRATIONS.md").read_text(encoding="utf-8").format(
+            notion_section=NOTION_SECTION.format(ds=ds) if ds else "",
+            calendar_section=CALENDAR_SECTION if cfg["calendar_enabled"] else "",
+        )
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     prompt = (
         f"{guide}\n\n---\n현재 시각: {now}\n"
@@ -292,7 +328,7 @@ def analyze_batch(cfg: dict, root: Path, exe: str, todo: list[Path]) -> bool:
         + "\n".join(f"- 스크립트/{p.name}" for p in todo)
     )
     cmd = [exe, "-p", "--permission-mode", "acceptEdits",
-           "--allowedTools", "Read", "Write", "Edit", "Glob", "Grep"]
+           "--allowedTools", "Read", "Write", "Edit", "Glob", "Grep", *cfg["extra_allowed_tools"]]
     before = len(pending_analysis(root, cfg["start_date"]))
     log.info("Claude 분석 시작: %d개 (분석 대기 전체 %d개)", len(todo), before)
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0

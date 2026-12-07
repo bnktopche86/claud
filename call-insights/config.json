@@ -11,5 +11,11 @@
   "start_date": "2026-12-07",
   "max_transcribe_per_run": 20,
   "analyze_batch_size": 10,
-  "max_analyze_batches_per_run": 4
+  "max_analyze_batches_per_run": 4,
+  "notion_data_source_id": "42f112cc-f847-815a-82d6-000b32d5f1fe",
+  "calendar_enabled": true,
+  "extra_allowed_tools": [
+    "mcp__claude_ai_Notion",
+    "mcp__claude_ai_Google_Calendar"
+  ]
 }
