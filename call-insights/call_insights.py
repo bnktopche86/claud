@@ -268,6 +268,9 @@ def run_analysis(cfg: dict, root: Path) -> None:
         log.info("분석할 스크립트 없음")
         return
     exe = shutil.which(cfg["claude_command"])
+    if not exe:  # PATH에 없으면 Claude Code 기본 설치 위치에서 찾기
+        default = Path.home() / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude")
+        exe = str(default) if default.exists() else None
     if not exe:
         log.error("claude 명령을 찾을 수 없어 분석을 건너뜁니다 (README의 'Claude Code 설치' 참고)")
         return
