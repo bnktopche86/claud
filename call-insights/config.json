@@ -1,0 +1,11 @@
+{
+  "input_dir": "G:\\내 드라이브\\통화녹음",
+  "output_root": "G:\\내 드라이브\\통화분석",
+  "model": "large-v3-turbo",
+  "device": "cpu",
+  "compute_type": "int8",
+  "language": "ko",
+  "run_analysis": true,
+  "claude_command": "claude",
+  "claude_timeout_minutes": 30
+}

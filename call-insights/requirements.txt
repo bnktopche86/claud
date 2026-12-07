@@ -1,0 +1,3 @@
+faster-whisper==1.2.1
+# av 19.x 에서는 faster-whisper 1.2.1 이 'metadata_errors' 오류로 실패함. av 15.1.0 에서 정상 동작 확인.
+av>=14,<16
