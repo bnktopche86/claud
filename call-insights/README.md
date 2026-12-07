@@ -68,6 +68,17 @@ Google Drive에 쌓아 줍니다.
 - 2분 뒤 첫 실행이 시작됩니다. 진행 상황은 `logs\call_insights.log`에서 볼 수 있어요.
 - 바로 돌려 보려면: `python call_insights.py`
 - 받아쓰기만 해 보려면: `python call_insights.py --no-analysis`
+- 무엇을 처리할지 미리 보려면 (아무것도 바꾸지 않음): `python call_insights.py --dry-run`
+
+### 처리 범위 설정 (`config.json`)
+| 항목 | 기본값 | 설명 |
+|---|---|---|
+| `start_date` | `2026-12-07` | 이 날짜 이전 통화는 처리하지 않음. 빈 값 `""`이면 전부 처리 |
+| `max_transcribe_per_run` | `20` | 한 번에 받아쓰는 최대 개수 (최신 통화부터). 나머지는 다음 회차에 |
+| `analyze_batch_size` | `10` | Claude 한 번 호출에 분석하는 스크립트 수 |
+| `max_analyze_batches_per_run` | `4` | 한 회차에 Claude를 부르는 최대 횟수 |
+
+통화 날짜는 파일명(`통화 녹음 이름_YYMMDD_HHMMSS.m4a`)에서 읽어요. 형식이 다르면 파일 수정 시각을 대신 써요.
 
 ---
 

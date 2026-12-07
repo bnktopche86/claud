@@ -7,5 +7,9 @@
   "language": "ko",
   "run_analysis": true,
   "claude_command": "claude",
-  "claude_timeout_minutes": 30
+  "claude_timeout_minutes": 30,
+  "start_date": "2026-12-07",
+  "max_transcribe_per_run": 20,
+  "analyze_batch_size": 10,
+  "max_analyze_batches_per_run": 4
 }

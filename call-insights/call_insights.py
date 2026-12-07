@@ -31,7 +31,6 @@ HALLUCINATIONS = (
     "구독과 좋아요", "구독 좋아요", "좋아요와 구독", "자막 제공", "자막 by", "MBC 뉴스",
 )
 SETTLE_SECONDS = 120  # 업로드 중일 수 있는 최근 파일은 다음 회차에 처리
-LOCK_STALE_SECONDS = 3 * 3600
 
 DEFAULT_CONFIG = {
     "input_dir": r"G:\내 드라이브\통화녹음",
@@ -43,6 +42,13 @@ DEFAULT_CONFIG = {
     "run_analysis": True,
     "claude_command": "claude",
     "claude_timeout_minutes": 30,
+    # 이 날짜(YYYY-MM-DD) 이전 통화는 처리하지 않음. 빈 값이면 전부 처리
+    "start_date": "",
+    # 한 번 실행할 때 받아쓰는 최대 개수 (최신 통화부터). 밀린 녹음은 다음 회차에 이어서 처리
+    "max_transcribe_per_run": 20,
+    # Claude 한 번 호출에 분석하는 스크립트 수, 한 회차에 호출하는 최대 횟수
+    "analyze_batch_size": 10,
+    "max_analyze_batches_per_run": 4,
 }
 
 log = logging.getLogger("call_insights")
@@ -68,25 +74,41 @@ def setup_logging(log_dir: Path) -> None:
         sh.setFormatter(fmt)
         log.addHandler(sh)
     log.setLevel(logging.INFO)
+    # pythonw(작업 스케줄러)에서는 stdout/stderr 가 없어서, 라이브러리가 출력하려다 죽을 수 있음
+    if sys.stderr is None or sys.stdout is None:
+        stream = open(log_dir / "console.log", "a", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stdout or stream
+        sys.stderr = sys.stderr or stream
 
 
 class Lock:
-    """이전 회차가 아직 돌고 있으면 겹쳐 실행하지 않도록 막는다."""
+    """이전 회차가 아직 돌고 있으면 겹쳐 실행하지 않도록 막는다.
+    OS 파일 잠금이라 PC 재시작이나 강제 종료로 프로세스가 죽으면 자동으로 풀린다."""
 
     def __init__(self, path: Path):
         self.path = path
         self.held = False
+        self.fh = None
 
     def __enter__(self):
-        if self.path.exists() and time.time() - self.path.stat().st_mtime < LOCK_STALE_SECONDS:
-            return self
-        self.path.write_text(str(os.getpid()), encoding="utf-8")
-        self.held = True
+        self.fh = open(self.path, "a+")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self.fh.seek(0)
+                msvcrt.locking(self.fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.held = True
+        except OSError:
+            self.fh.close()
+            self.fh = None
         return self
 
     def __exit__(self, *exc):
-        if self.held:
-            self.path.unlink(missing_ok=True)
+        if self.fh:
+            self.fh.close()  # 닫으면 잠금도 풀림
 
 
 def safe_name(text: str) -> str:
@@ -114,20 +136,25 @@ def fmt_ts(seconds: float) -> str:
 
 # ---------------------------------------------------------------- 받아쓰기
 
-def find_new_recordings(input_dir: Path, state: dict) -> list[Path]:
+def find_new_recordings(input_dir: Path, state: dict, start: dt.datetime | None) -> list[Path]:
+    """아직 받아쓰지 않은 녹음을 최신 통화부터 돌려준다."""
     now = time.time()
     found = []
-    for p in sorted(input_dir.rglob("*")):
+    for p in input_dir.rglob("*"):
         if not p.is_file() or p.suffix.lower() not in AUDIO_EXT:
             continue
         key = str(p.relative_to(input_dir))
         if key in state:
             continue
+        when = parse_recording(p)[1]
+        if start and when < start:
+            continue
         if now - p.stat().st_mtime < SETTLE_SECONDS:
             log.info("업로드 중일 수 있어 다음에 처리: %s", key)
             continue
-        found.append(p)
-    return found
+        found.append((when, p))
+    found.sort(key=lambda x: x[0], reverse=True)
+    return [p for _, p in found]
 
 
 def load_model(cfg: dict):
@@ -193,11 +220,17 @@ def run_transcription(cfg: dict, root: Path) -> int:
     state_path.parent.mkdir(parents=True, exist_ok=True)
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
 
-    todo = find_new_recordings(input_dir, state)
+    start = dt.datetime.strptime(cfg["start_date"], "%Y-%m-%d") if cfg["start_date"] else None
+    todo = find_new_recordings(input_dir, state, start)
     if not todo:
         log.info("새 녹음 없음")
         return 0
-    log.info("새 녹음 %d개", len(todo))
+    limit = int(cfg["max_transcribe_per_run"])
+    if len(todo) > limit:
+        log.info("받아쓸 녹음 %d개 중 최신 %d개만 이번에 처리 (나머지는 다음 회차)", len(todo), limit)
+        todo = todo[:limit]
+    else:
+        log.info("새 녹음 %d개", len(todo))
     model = load_model(cfg)
     done = 0
     for src in todo:
@@ -221,8 +254,7 @@ def pending_analysis(root: Path) -> list[Path]:
 
 
 def run_analysis(cfg: dict, root: Path) -> None:
-    todo = pending_analysis(root)
-    if not todo:
+    if not pending_analysis(root):
         log.info("분석할 스크립트 없음")
         return
     exe = shutil.which(cfg["claude_command"])
@@ -231,7 +263,14 @@ def run_analysis(cfg: dict, root: Path) -> None:
         return
     for sub in ("요약", "사람별", "일일요약"):
         (root / sub).mkdir(exist_ok=True)
+    for _ in range(int(cfg["max_analyze_batches_per_run"])):
+        todo = pending_analysis(root)[: int(cfg["analyze_batch_size"])]
+        if not todo or not analyze_batch(cfg, root, exe, todo):
+            break
 
+
+def analyze_batch(cfg: dict, root: Path, exe: str, todo: list[Path]) -> bool:
+    """스크립트 몇 개를 Claude로 분석. 실패하면 False (남은 건 다음 회차에 재시도)."""
     guide = (HERE / "ANALYZE.md").read_text(encoding="utf-8")
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     prompt = (
@@ -241,7 +280,8 @@ def run_analysis(cfg: dict, root: Path) -> None:
     )
     cmd = [exe, "-p", "--permission-mode", "acceptEdits",
            "--allowedTools", "Read", "Write", "Edit", "Glob", "Grep"]
-    log.info("Claude 분석 시작: %d개", len(todo))
+    before = len(pending_analysis(root))
+    log.info("Claude 분석 시작: %d개 (분석 대기 전체 %d개)", len(todo), before)
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
         res = subprocess.run(cmd, input=prompt, cwd=root, capture_output=True, text=True,
@@ -249,21 +289,42 @@ def run_analysis(cfg: dict, root: Path) -> None:
                              timeout=cfg["claude_timeout_minutes"] * 60, creationflags=flags)
     except subprocess.TimeoutExpired:
         log.error("Claude 분석 시간 초과 (다음 회차에 이어서 처리)")
-        return
+        return False
     if res.returncode != 0:
         log.error("Claude 분석 실패 (코드 %s): %s", res.returncode, (res.stderr or res.stdout)[-2000:])
-        return
+        return False
     left = len(pending_analysis(root))
     log.info("Claude 분석 끝 (남은 스크립트 %d개). 응답 끝부분: %s", left, res.stdout.strip()[-500:])
+    return left < before
 
 
 # ---------------------------------------------------------------- main
+
+def dry_run(cfg: dict, root: Path) -> int:
+    input_dir = Path(cfg["input_dir"])
+    state_path = root / ".state" / "transcribed.json"
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+    start = dt.datetime.strptime(cfg["start_date"], "%Y-%m-%d") if cfg["start_date"] else None
+    audio = [p for p in input_dir.rglob("*") if p.is_file() and p.suffix.lower() in AUDIO_EXT]
+    todo = find_new_recordings(input_dir, state, start)
+    print(f"녹음 파일 전체: {len(audio)}개 / start_date: {cfg['start_date'] or '(없음)'}")
+    print(f"받아쓸 대상: {len(todo)}개 (한 회차에 최대 {cfg['max_transcribe_per_run']}개)")
+    for p in todo[:15]:
+        who, when = parse_recording(p)
+        print(f"  {when:%Y-%m-%d %H:%M}  {who}  ←  {p.name}")
+    print("파일명 예시 (날짜를 읽는 방식 확인용):")
+    for p in audio[:5]:
+        who, when = parse_recording(p)
+        print(f"  {p.name}  →  {when:%Y-%m-%d %H:%M} / {who}")
+    return 0
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="통화 녹음 받아쓰기 + 분석")
     ap.add_argument("--config", default=str(HERE / "config.json"))
     ap.add_argument("--no-analysis", action="store_true", help="받아쓰기만 하고 분석은 건너뜀")
     ap.add_argument("--download-model", action="store_true", help="모델만 미리 받고 끝냄 (설치 때 사용)")
+    ap.add_argument("--dry-run", action="store_true", help="처리할 녹음 목록만 보여주고 아무것도 하지 않음")
     args = ap.parse_args()
 
     cfg = load_config(Path(args.config))
@@ -273,16 +334,24 @@ def main() -> int:
         print("모델 준비 완료")
         return 0
     root = Path(cfg["output_root"])
+    if args.dry_run:
+        return dry_run(cfg, root)
     root.mkdir(parents=True, exist_ok=True)
     setup_logging(HERE / "logs")
 
-    with Lock(HERE / "logs" / "running.lock") as lock:
+    log.info("===== 실행 시작 (pid %d) =====", os.getpid())
+    with Lock(HERE / "logs" / "run.lock") as lock:
         if not lock.held:
             log.info("이전 회차가 아직 실행 중이라 이번 회차는 건너뜀")
             return 0
-        run_transcription(cfg, root)
-        if cfg["run_analysis"] and not args.no_analysis:
-            run_analysis(cfg, root)
+        try:
+            run_transcription(cfg, root)
+            if cfg["run_analysis"] and not args.no_analysis:
+                run_analysis(cfg, root)
+        except Exception:
+            log.exception("예상하지 못한 오류")
+            return 1
+    log.info("===== 실행 끝 =====")
     return 0
 
 
